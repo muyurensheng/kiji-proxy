@@ -973,3 +973,32 @@ func dummyForTest(t *testing.T, mapping *PIIMapping, original string) (string, b
 	}
 	return value, found
 }
+
+func TestPasswordWriteGuards(t *testing.T) {
+	db := newTestDB(t)
+	ctx := t.Context()
+	for _, msg := range []string{`{"password":"fake"}`, `{"\u5bc6\u7801":"fake"}`, "DB_PASSWORD=fake", "pwd: fake", "密碼是 fake",
+		"sk-proj-abcdefghij0123456789", "ghp_abcdefghij0123456789", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJkZW1vIn0.c2ln", "token=fakevalue", "CVV: 123", "安全码是123", "有效期: 12/28", "Valid Thru 12/28", "CLIENT_SECRET: fake"} {
+		if err := db.InsertLog(ctx, msg, "response_original", nil, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.InsertLog(ctx, "placeholder", "request_masked", []detectors.Entity{{Label: "password", Text: "fake"}}, false); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := db.GetLogsCount(ctx); err != nil || n != 0 {
+		t.Fatalf("log count %d: %v", n, err)
+	}
+	if err := db.StoreMapping(ctx, "fake", "replacement", "PASSWORD", 1); err == nil {
+		t.Fatal("password stored")
+	}
+	if err := db.StoreMapping(ctx, "fake", "replacement", "SECURITYTOKEN", 1); err == nil {
+		t.Fatal("token stored")
+	}
+	if n, err := db.GetMappingsCount(ctx); err != nil || n != 0 {
+		t.Fatalf("mapping count %d: %v", n, err)
+	}
+	if _, err := db.GetOrCreateMapping(ctx, "密码是 fake", "replacement", "CUSTOM", 1); err == nil {
+		t.Fatal("password context stored")
+	}
+}

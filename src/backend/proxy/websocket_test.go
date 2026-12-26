@@ -2,9 +2,11 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -197,5 +199,88 @@ func TestWebSocketPlainPassthrough(t *testing.T) {
 	var reply [4]byte
 	if _, err = io.ReadFull(reader, reply[:]); err != nil || reply != [4]byte{0x81, 2, 'o', 'k'} {
 		t.Fatalf("echo: %x %v", reply, err)
+	}
+}
+
+func TestCONNECTTunnelsOtherHosts(t *testing.T) {
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	h := newTestHandler(t, &mockDetector{}, nil)
+	proxy := httptest.NewServer(NewTransparentProxy(newTestRouter(), nil, h, h.config))
+	defer proxy.Close()
+	proxyURL, _ := url.Parse(proxy.URL)
+	// The client trusts only the upstream certificate, so interception would fail.
+	client := upstream.Client()
+	client.Timeout = 5 * time.Second
+	client.Transport.(*http.Transport).Proxy = http.ProxyURL(proxyURL)
+	req, err := http.NewRequest(http.MethodGet, upstream.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatal(resp.Status)
+	}
+}
+
+type extraDetectorProvider struct{ detector detectors.Detector }
+
+func (p extraDetectorProvider) GetDetectorWith(extra ...detectors.Detector) (detectors.Detector, error) {
+	return detectors.NewCompositeDetector(append([]detectors.Detector{p.detector}, extra...)...), nil
+}
+
+func TestWebSocketCustomToolRoundTrip(t *testing.T) {
+	const secret = `Demo"Test7788`
+	detector, err := detectors.NewRegexDetector([]detectors.RegexPattern{
+		{Name: "PASSWORD", Pattern: `password is (?P<pii>\S+)`},
+		{Name: "PASSWORD", Pattern: `Test7788`}, // Like the model, it finds only part of the bare value.
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := responseSession{service: pii.NewMaskingService(extraDetectorProvider{detector}, pii.NewGeneratorService(), nil)}
+	send := func(event map[string]any, outbound bool) string {
+		t.Helper()
+		data, err := json.Marshal(event)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames, err := s.transform(t.Context(), data, outbound)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(bytes.Join(frames, nil))
+	}
+	send(map[string]any{"type": "response.create", "input": "password is " + secret}, true)
+	if len(s.pairs) != 1 {
+		t.Fatalf("got %d pairs", len(s.pairs))
+	}
+	var token string
+	for token = range s.pairs {
+	}
+	call := map[string]any{"type": "custom_tool_call", "name": "exec", "input": "echo " + token}
+	quoted, _ := json.Marshal("echo " + secret)
+	for _, event := range []map[string]any{
+		{"type": "response.custom_tool_call_input.delta", "delta": "echo " + token},
+		{"type": "response.custom_tool_call_input.done", "input": "echo " + token},
+		{"type": "response.output_item.done", "item": call},
+		{"type": "response.completed", "response": map[string]any{"id": "resp_1", "output": []any{call}}},
+	} {
+		if got := send(event, false); !strings.Contains(got, string(quoted)) || strings.Contains(got, token) {
+			t.Errorf("%s was not restored: %s", event["type"], got)
+		}
+	}
+	// The tool prints the bare value, without the field name.
+	got := send(map[string]any{"type": "response.create", "previous_response_id": "resp_1", "input": []any{
+		map[string]any{"type": "custom_tool_call_output", "call_id": "call_1", "output": secret + "\n"},
+	}}, true)
+	if strings.Contains(got, "Demo") || strings.Contains(got, "Test7788") || !strings.Contains(got, token) {
+		t.Errorf("bare value reached upstream: %s", got)
 	}
 }

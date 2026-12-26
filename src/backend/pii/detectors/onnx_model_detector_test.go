@@ -1015,3 +1015,33 @@ func TestSoftmaxConfidence_Uniform(t *testing.T) {
 		t.Errorf("Expected confidence ~%f for uniform logits, got %f", expected, conf)
 	}
 }
+
+func TestKeepChineseText(t *testing.T) {
+	for _, tc := range []struct {
+		label, before, value, after string
+		keep                        bool
+	}{
+		{"FIRSTNAME", "我是", "张三", "，", true},
+		{"FIRSTNAME", "I am ", "John", ".", false},
+		{"SURNAME", "", "田中", "さくら", false},
+		{"COMPANYNAME", "", "株式会社サンプル", "", false},
+		{"COMPANYNAME", "", "Acme科技", "", true},
+		{"STREET", "123 ", "Main St", "", false},
+		{"STREET", "", "世纪大道", "100号", true},
+		{"CITY", "in ", "Boston", "", false},
+		{"STATE", "", "NY", "", false},
+		{"COUNTRY", "", "France", "", false},
+		{"BUILDINGNUM", "", "123", " Main St", false},
+		{"BUILDINGNUM", "", "100", "号", true},
+		{"ZIP", "NY ", "10001", "", false},
+		{"EMAIL", "", "a@example.com", "", true},
+		{"USERNAME", "", "john", "", true},
+	} {
+		text := tc.before + tc.value + tc.after
+		start := len(tc.before)
+		got := keepChineseText([]Entity{{Text: tc.value, Label: tc.label, StartPos: start, EndPos: start + len(tc.value)}}, text)
+		if (len(got) == 1) != tc.keep {
+			t.Errorf("%s in %q: kept=%v, want %v", tc.label, text, len(got) == 1, tc.keep)
+		}
+	}
+}

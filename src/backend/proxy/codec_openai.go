@@ -39,8 +39,9 @@ func newOpenAICodec(mapping map[string]string) *openaiCodec {
 
 // argumentsChannel reports whether an event type carries a fragment of a JSON
 // string (tool-call arguments), whose restored originals must be JSON-escaped.
+// Custom tool input is free-form text, so it is restored without escaping.
 func argumentsChannel(typ string) bool {
-	return strings.Contains(typ, "function_call_arguments") || strings.Contains(typ, "custom_tool_call_input")
+	return strings.Contains(typ, "function_call_arguments")
 }
 
 // doneFields are the fields a Responses `*.done` event uses to carry the full
@@ -249,8 +250,14 @@ func (c *openaiCodec) flushTail() []byte {
 func restoreTextFields(v interface{}, restore, restoreJSON func(string) string) {
 	switch t := v.(type) {
 	case map[string]interface{}:
+		typ, _ := t[jsonKeyType].(string)
+		customTool := typ == "custom_tool_call" || typ == "response.custom_tool_call_input.done"
 		for k, val := range t {
 			if s, ok := val.(string); ok {
+				if k == "input" && customTool {
+					t[k] = restore(s)
+					continue
+				}
 				for _, field := range doneFields {
 					if k == field {
 						if k == "arguments" {

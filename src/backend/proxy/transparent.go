@@ -102,6 +102,13 @@ func (tp *TransparentProxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Tunnel hosts that are not AI providers. Clients also send their other
+	// HTTPS traffic here, such as git fetches and package downloads.
+	if r.Method == http.MethodConnect && !tp.router.ShouldIntercept(r.URL.Host) {
+		tp.passthroughCONNECT(w, r, r.URL.Host)
+		return
+	}
+
 	// Determine provider for current request
 	provider, err := tp.handler.providers.GetProviderFromHost(r.Host, "[TransparentProxy]")
 	if err != nil {

@@ -6,6 +6,8 @@ package pii
 import (
 	"context"
 	"os"
+	"reflect"
+	"sync"
 	"testing"
 	"time"
 )
@@ -206,8 +208,6 @@ func TestONNXModelDetector_DetectKnownPII(t *testing.T) {
 	}{
 		{"SSN", "My social security number is 123-45-6789", "SSN"},
 		{"Email", "Send email to test@example.com please", "EMAIL"},
-		{"FirstName", "Hello, my name is John", "FIRSTNAME"},
-		{"Surname", "Mr. Smith is here", "SURNAME"},
 		{"PhoneNumber", "Call me at 555-123-4567", "PHONENUMBER"},
 	}
 
@@ -286,5 +286,64 @@ func TestONNXModelDetector_EmptyText(t *testing.T) {
 
 	if len(output.Entities) != 0 {
 		t.Errorf("Expected 0 entities for empty text, got %d", len(output.Entities))
+	}
+}
+
+// Concurrent requests share one session and its tensors. Each result must match
+// the sequential result for the same text, and Close must be safe.
+func TestONNXModelDetector_ConcurrentDetect(t *testing.T) {
+	skipIfNoONNX(t)
+	detector, err := NewONNXModelDetectorSimple(testModelPath, testTokenizerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	texts := []string{
+		"My name is John Smith and my email is john@example.com",
+		"Call Maria Garcia at 212-555-0147 in Boston",
+		"The build finished without errors",
+	}
+	want := make([]DetectorOutput, len(texts))
+	for i, text := range texts {
+		if want[i], err = detector.Detect(t.Context(), DetectorInput{Text: text}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if len(want[0].Entities) == 0 {
+		t.Fatal("model found no entities")
+	}
+	var wg sync.WaitGroup
+	for n := range 12 {
+		wg.Go(func() {
+			i := n % len(texts)
+			got, err := detector.Detect(t.Context(), DetectorInput{Text: texts[i]})
+			if err != nil || !reflect.DeepEqual(got, want[i]) {
+				t.Errorf("%q: %+v %v", texts[i], got, err)
+			}
+		})
+	}
+	wg.Wait()
+	if err := detector.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := detector.Detect(t.Context(), DetectorInput{Text: texts[0]}); err == nil {
+		t.Error("closed detector accepted input")
+	}
+}
+
+func TestONNXModelDetector_IgnoresForeignFreeText(t *testing.T) {
+	skipIfNoONNX(t)
+	detector, err := NewONNXModelDetectorSimple(testModelPath, testTokenizerPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer detector.Close()
+	for _, text := range []string{
+		"John Smith works at Acme Corporation, 123 Main St, New York, NY 10001",
+		"田中さくらは株式会社サンプルで働いています",
+	} {
+		out, err := detector.Detect(t.Context(), DetectorInput{Text: text})
+		if err != nil || len(out.Entities) != 0 {
+			t.Errorf("%q: %+v %v", text, out.Entities, err)
+		}
 	}
 }

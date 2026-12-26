@@ -2,6 +2,7 @@ package pii
 
 import (
 	"math/rand"
+	"sync"
 	"time"
 
 	piiGenerators "github.com/dataiku/kiji-proxy/src/backend/pii/generators"
@@ -39,6 +40,7 @@ const (
 
 // GeneratorService handles PII replacement generation
 type GeneratorService struct {
+	mu  sync.Mutex // rand.Rand is not safe for concurrent requests
 	rng *rand.Rand
 }
 
@@ -60,6 +62,13 @@ const generateAttempts = 3
 // few collisions we fall back to GenericGenerator's [REDACTED_...] placeholder,
 // which embeds a hash of the original and therefore never equals it.
 func (s *GeneratorService) GenerateReplacement(label, originalText string) string {
+	// Restoration replaces substrings. A bare number such as "45" would also
+	// rewrite unrelated digits in responses and tool arguments.
+	if label == labelAge || label == labelBuildingNum {
+		return freshMappingPlaceholder()
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	generator := s.getGeneratorForLabel(label)
 	for attempt := 0; attempt < generateAttempts; attempt++ {
 		if replacement := generator(originalText); replacement != originalText {
@@ -74,7 +83,6 @@ func (s *GeneratorService) getGeneratorForLabel(label string) func(string) strin
 	generators := map[string]func(string) string{
 		labelSurname:          func(original string) string { return piiGenerators.SurnameGenerator(s.rng, original) },
 		labelFirstName:        func(original string) string { return piiGenerators.FirstNameGenerator(s.rng, original) },
-		labelBuildingNum:      func(original string) string { return piiGenerators.BuildingNumGenerator(s.rng, original) },
 		labelDateOfBirth:      func(original string) string { return piiGenerators.DateOfBirthGenerator(s.rng, original) },
 		labelEmail:            func(original string) string { return piiGenerators.EmailGenerator(s.rng, original) },
 		labelPhoneNumber:      func(original string) string { return piiGenerators.PhoneGenerator(s.rng, original) },
@@ -94,7 +102,6 @@ func (s *GeneratorService) getGeneratorForLabel(label string) func(string) strin
 		labelLicensePlateNum:  func(original string) string { return piiGenerators.LicensePlateNumGenerator(s.rng, original) },
 		labelPassword:         func(original string) string { return piiGenerators.PasswordGenerator(s.rng, original) },
 		labelIBAN:             func(original string) string { return piiGenerators.IbanGenerator(s.rng, original) },
-		labelAge:              func(original string) string { return piiGenerators.AgeGenerator(s.rng, original) },
 		labelSecurityToken:    func(original string) string { return piiGenerators.SecurityTokenGenerator(s.rng, original) },
 		labelCreditCardNumber: func(original string) string { return piiGenerators.CreditCardGenerator(s.rng, original) },
 		labelUsername:         func(original string) string { return piiGenerators.UsernameGenerator(s.rng, original) },

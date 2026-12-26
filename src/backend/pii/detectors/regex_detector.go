@@ -13,6 +13,17 @@ import (
 // matches carry full confidence rather than a probability.
 const regexMatchConfidence = 1.0
 
+// codeValue recognizes text that follows a field name in source code or prose
+// without being a value: types, literals, references, calls and placeholders.
+var codeValue = regexp.MustCompile(`^(?:` +
+	`(?i:\*?(?:string|str|text|varchar|bytes?|int(?:eger)?|number|float|bool(?:ean)?|object|any|null|nil|none|undefined|true|false|self|this|required|optional|password|passwd|token|secret|api_?key|username|authentication|authorization|credentials))[)\]}>|:;?!.]*|` +
+	`[A-Za-z_][\w.]*\((?:[A-Za-z_][\w.]*)?[);]*|` +
+	`[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*\.\w*(?i:password|passwd|pwd|token|secret|key|username|name)[)\]};]*|` +
+	`(?:process\.env|os\.environ)\b.*|` +
+	`\$\{?[A-Z_][A-Z0-9_]*\}?|\$\{\{?.*|\{\{?[\w. ]*\}?\}?|<[^>]*>|\*+|%[sdvq]|` +
+	`什么|多少|必填|不能为空|为空` +
+	`)$`)
+
 // RegexPattern is a single named regular expression to match against input text.
 // Name is emitted as the entity Label (type) for every match the pattern produces.
 type RegexPattern struct {
@@ -151,7 +162,7 @@ func (d *RegexDetector) Detect(ctx context.Context, input DetectorInput) (Detect
 		return DetectorOutput{Text: input.Text}, nil
 	}
 
-	var entities []Entity
+	var groups [][]Entity
 	for _, p := range patterns {
 		// Respect cancellation between patterns so large inputs stay responsive.
 		select {
@@ -160,8 +171,18 @@ func (d *RegexDetector) Detect(ctx context.Context, input DetectorInput) (Detect
 		default:
 		}
 
-		for _, loc := range p.re.FindAllStringIndex(input.Text, -1) {
-			start, end := loc[0], loc[1]
+		if input.isDisabled(p.name) {
+			continue
+		}
+
+		// A named group preserves context such as the field name in "password=...".
+		group := max(0, p.re.SubexpIndex("pii"))
+		var entities []Entity
+		for _, loc := range p.re.FindAllStringSubmatchIndex(input.Text, -1) {
+			start, end := loc[2*group], loc[2*group+1]
+			if start < 0 || end <= start || (group > 0 && codeValue.MatchString(input.Text[start:end])) {
+				continue
+			}
 			entities = append(entities, Entity{
 				Text:       input.Text[start:end],
 				Label:      p.name,
@@ -170,11 +191,14 @@ func (d *RegexDetector) Detect(ctx context.Context, input DetectorInput) (Detect
 				Confidence: regexMatchConfidence,
 			})
 		}
+		if len(entities) > 0 {
+			groups = append(groups, entities)
+		}
 	}
 
 	return DetectorOutput{
 		Text:     input.Text,
-		Entities: entities,
+		Entities: mergeChunkEntities(groups, input.Text),
 	}, nil
 }
 

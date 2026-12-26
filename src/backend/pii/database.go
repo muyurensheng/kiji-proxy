@@ -432,6 +432,9 @@ type LogEntry struct {
 
 // InsertLog inserts a log entry into the logs table
 func (s *SQLitePIIMappingDB) InsertLog(ctx context.Context, message string, direction string, entities []detectors.Entity, blocked bool) error {
+	if ContainsPassword(message, entities) {
+		return nil
+	}
 	if s.debugMode {
 		log.Printf("[InsertLog] Direction: %s, Message length: %d, Entities: %d", direction, len(message), len(entities))
 	}

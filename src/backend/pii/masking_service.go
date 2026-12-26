@@ -3,6 +3,7 @@ package pii
 import (
 	"context"
 	"log"
+	"regexp"
 	"sort"
 	"strings"
 
@@ -14,6 +15,8 @@ import (
 // Short strings (e.g., a possessive "s" tokenizer artifact) would cause
 // runaway false replacements.
 const minSweepLen = 3
+
+var shortNumber = regexp.MustCompile(`^(?:[0-9]{1,4}|[0-9]{1,2}[/|.-][0-9]{2,4})$`)
 
 // MaskedResult represents the result of masking PII in text
 type MaskedResult struct {
@@ -61,12 +64,14 @@ func (s *MaskingService) MaskText(ctx context.Context, text string, profile *Res
 // MaskingRequest pins reuse decisions across detection and all fields of one
 // request. Returned mappings belong to that request until its response finishes.
 type MaskingRequest struct {
-	service *MaskingService
-	ctx     context.Context
-	err     error
-	strict  bool
-	session *mappingSession
-	profile *ResolvedProfile
+	service   *MaskingService
+	ctx       context.Context
+	err       error
+	strict    bool
+	transient map[string]string
+	known     []detectors.RegexPattern
+	session   *mappingSession
+	profile   *ResolvedProfile
 }
 
 func (s *MaskingService) BeginRequest(ctx context.Context, profile *ResolvedProfile) (*MaskingRequest, error) {
@@ -91,6 +96,28 @@ func (s *MaskingService) BeginStrictRequest(ctx context.Context, profile *Resolv
 		r.strict = true
 	}
 	return r, err
+}
+
+// ProtectPasswords keeps mappings local even when the password key and its
+// value are processed separately (for example, in a JSON tool payload).
+func (r *MaskingRequest) ProtectPasswords(text string, entities []detectors.Entity) {
+	if r.transient == nil && ContainsPassword(text, entities) {
+		r.transient = make(map[string]string)
+	}
+}
+
+// RememberCredential masks later copies of a credential with the same token.
+// A tool can print a password without the field name that the rules need.
+func (r *MaskingRequest) RememberCredential(token, original string) {
+	// shortcut: values under 6 bytes are skipped because they match unrelated text.
+	if !strings.HasPrefix(token, mappingPlaceholderPrefix) || len(original) < 6 {
+		return
+	}
+	if r.transient == nil {
+		r.transient = make(map[string]string)
+	}
+	r.transient[original] = token
+	r.known = append(r.known, detectors.RegexPattern{Name: "PASSWORD", Pattern: regexp.QuoteMeta(original)})
 }
 
 // Close releases the database view after all fields have been masked.
@@ -123,6 +150,15 @@ func (r *MaskingRequest) MaskText(text string, logPrefix string) MaskedResult {
 			extra = append(extra, profile.regex)
 		}
 		input.EntityConfidenceThreshold = profile.Confidence
+		input.Disabled = profile.disabled
+	}
+	if len(r.known) > 0 {
+		known, err := detectors.NewRegexDetector(r.known)
+		if err != nil {
+			r.err = err
+			return MaskedResult{}
+		}
+		extra = append(extra, known)
 	}
 	get := s.detectorProvider.GetDetectorWith
 	if r.strict {
@@ -163,6 +199,10 @@ func (r *MaskingRequest) MaskText(text string, logPrefix string) MaskedResult {
 	if err := r.ctx.Err(); err != nil {
 		r.err = err
 		return MaskedResult{}
+	}
+
+	if len(piiFound.Entities) > 0 {
+		r.ProtectPasswords(text, piiFound.Entities)
 	}
 
 	// Drop entities whose type the profile has disabled. Disabled types pass
@@ -213,7 +253,13 @@ func (r *MaskingRequest) MaskText(text string, logPrefix string) MaskedResult {
 		// Reuse a previously assigned dummy if we have one, so the same original
 		// PII maps to the same dummy across requests. Generate + persist on miss.
 		var maskedEntityText string
-		if r.session != nil {
+		if r.transient != nil {
+			maskedEntityText = r.transient[originalText]
+			if maskedEntityText == "" {
+				maskedEntityText = freshMappingPlaceholder()
+				r.transient[originalText] = maskedEntityText
+			}
+		} else if r.session != nil {
 			dummy, ok, err := r.session.dummy(r.ctx, originalText)
 			if err != nil {
 				r.err = err
@@ -264,7 +310,8 @@ func (r *MaskingRequest) MaskText(text string, logPrefix string) MaskedResult {
 	type sweep struct{ original, masked string }
 	sweeps := make([]sweep, 0, len(maskedToOriginal))
 	for masked, original := range maskedToOriginal {
-		if len(original) >= minSweepLen {
+		// Short numbers such as a CVV also occur in unrelated text.
+		if len(original) >= minSweepLen && !shortNumber.MatchString(original) {
 			sweeps = append(sweeps, sweep{original, masked})
 		}
 	}

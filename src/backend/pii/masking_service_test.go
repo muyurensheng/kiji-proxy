@@ -503,3 +503,12 @@ func mustMaskText(t *testing.T, svc *MaskingService, text, prefix string, profil
 	}
 	return result
 }
+
+func TestMaskText_ShortCardCodeDoesNotRewriteOtherNumbers(t *testing.T) {
+	text := "cvv 123, line 123, room 1234"
+	svc := newTestMaskingService(t, []detectors.Entity{{Text: "123", Label: "SECURITYTOKEN", StartPos: 4, EndPos: 7, Confidence: 1}})
+	got := mustMaskText(t, svc, text, "[test]")
+	if !strings.HasSuffix(got.MaskedText, ", line 123, room 1234") || strings.HasPrefix(got.MaskedText, "cvv 123") {
+		t.Errorf("masked text: %q", got.MaskedText)
+	}
+}

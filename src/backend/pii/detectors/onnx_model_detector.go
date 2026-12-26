@@ -3,13 +3,18 @@ package pii
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
+	"sync"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/daulet/tokenizers"
 	onnxruntime "github.com/yalue/onnxruntime_go"
@@ -42,6 +47,8 @@ type crfParams struct {
 
 // ONNXModelDetectorSimple implements DetectorClass using an internal ONNX model
 type ONNXModelDetectorSimple struct {
+	// mu serializes inference and Close because the session reuses its tensors.
+	mu                        sync.Mutex
 	tokenizer                 *tokenizers.Tokenizer
 	session                   *onnxruntime.AdvancedSession
 	inputTensor               *onnxruntime.Tensor[int64]
@@ -262,6 +269,16 @@ func (d *ONNXModelDetectorSimple) EntityTypes() []string {
 
 // Detect processes the input and returns detected entities
 func (d *ONNXModelDetectorSimple) Detect(ctx context.Context, input DetectorInput) (DetectorOutput, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return DetectorOutput{}, err
+	}
+	// A hot reload can close this detector while a request still holds it.
+	if d.tokenizer == nil {
+		return DetectorOutput{}, errors.New("detector is closed")
+	}
+
 	// Initialize session and tensors on first use
 	if d.session == nil {
 		if err := d.initializeSession(); err != nil {
@@ -311,7 +328,9 @@ func (d *ONNXModelDetectorSimple) Detect(ctx context.Context, input DetectorInpu
 		// Process results for this chunk
 		// Offsets in chunk already contain absolute character positions from original text
 		entities := d.processOutputInline(input.Text, chunk.tokenIDs, chunk.offsets, threshold)
-		chunkEntities = append(chunkEntities, entities)
+		// Filter before merging so that a dropped span cannot widen another match.
+		entities = slices.DeleteFunc(entities, func(e Entity) bool { return input.isDisabled(e.Label) })
+		chunkEntities = append(chunkEntities, keepChineseText(entities, input.Text))
 	}
 
 	// Merge entities from all chunks, handling overlaps
@@ -689,8 +708,6 @@ func (d *ONNXModelDetectorSimple) processOutputInline(originalText string, token
 		}
 
 		token := d.decodeEntityToken(i, tokenIDs[i], originalText, offsets, outputData, bestLabels, state.currentEntity, threshold)
-		fmt.Printf("[ONNX Model Response] Token %d: id=%d text=%q offset=(%d,%d) label=%q confidence=%.4f\n",
-			i, token.tokenID, token.text, offsets[i][0], offsets[i][1], token.label, token.confidence)
 
 		state.consume(d, token, originalText, offsets)
 	}
@@ -701,11 +718,8 @@ func (d *ONNXModelDetectorSimple) processOutputInline(originalText string, token
 	// Filter out entities with empty text (e.g. from special tokens like [CLS]/[SEP])
 	entities := filterEmptyEntities(state.entities)
 
-	fmt.Printf("[ONNX Model Response] Extracted %d entities from chunk:\n", len(entities))
-	for i, e := range entities {
-		fmt.Printf("[ONNX Model Response]   Entity %d: label=%q text=%q pos=(%d,%d) confidence=%.4f\n",
-			i, e.Label, e.Text, e.StartPos, e.EndPos, e.Confidence)
-	}
+	// Never print token or entity text: stdout may be persisted.
+	fmt.Printf("[ONNX Model Response] Extracted %d entities from chunk\n", len(entities))
 
 	return entities
 }
@@ -930,6 +944,8 @@ func (d *ONNXModelDetectorSimple) updateInputTensors(inputIDs, attentionMask []i
 
 // Close implements the Detector interface
 func (d *ONNXModelDetectorSimple) Close() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	var errs []error
 
 	if d.session != nil {
@@ -1022,6 +1038,43 @@ func chunkTokens(tokenIDs []uint32, offsets []tokenizers.Offset) []tokenChunk {
 	return chunks
 }
 
+// keepChineseText drops free text that is not Chinese. The model also labels
+// English and Japanese names and addresses, which must pass through unmasked.
+// Kanji without adjacent kana cannot be told apart from Chinese and is kept.
+func keepChineseText(entities []Entity, text string) []Entity {
+	return slices.DeleteFunc(entities, func(e Entity) bool {
+		before, _ := utf8.DecodeLastRuneInString(text[:e.StartPos])
+		after, _ := utf8.DecodeRuneInString(text[e.EndPos:])
+		switch e.Label {
+		case "SURNAME", "FIRSTNAME", "COMPANYNAME", "COUNTRY", "STATE", "CITY", "STREET":
+			return !strings.ContainsFunc(e.Text, isHan) || strings.ContainsFunc(e.Text, isKana) || isKana(before) || isKana(after)
+		case "BUILDINGNUM":
+			return !strings.ContainsFunc(e.Text, isHan) && !isHan(after)
+		case "ZIP":
+			// Six digits need an explicit field name, which the regex rules check.
+			return true
+		}
+		return false
+	})
+}
+
+func isHan(r rune) bool  { return unicode.Is(unicode.Han, r) }
+func isKana(r rune) bool { return unicode.In(r, unicode.Hiragana, unicode.Katakana) || r == 'ー' }
+
+// isCredential reports labels that storage protection depends on.
+func isCredential(label string) bool {
+	return label == "PASSWORD" || label == "SECURITYTOKEN"
+}
+
+// outranks reports whether a should relabel an overlapping b. Credentials win
+// regardless of confidence so that they never reach persistent mappings.
+func outranks(a, b Entity) bool {
+	if isCredential(a.Label) != isCredential(b.Label) {
+		return isCredential(a.Label)
+	}
+	return a.Confidence > b.Confidence
+}
+
 // mergeChunkEntities combines entities from multiple chunks, handling overlaps.
 // The originalText parameter is used to correctly reconstruct text when merging
 // overlapping entities, avoiding potential string corruption from naive concatenation.
@@ -1043,8 +1096,8 @@ func mergeChunkEntities(chunkEntities [][]Entity, originalText string) []Entity 
 		return []Entity{}
 	}
 
-	// Sort by start position
-	sort.Slice(allEntities, func(i, j int) bool {
+	// Stable sorting lets the detector and rule order break exact ties.
+	sort.SliceStable(allEntities, func(i, j int) bool {
 		if allEntities[i].StartPos != allEntities[j].StartPos {
 			return allEntities[i].StartPos < allEntities[j].StartPos
 		}
@@ -1052,41 +1105,25 @@ func mergeChunkEntities(chunkEntities [][]Entity, originalText string) []Entity 
 		return allEntities[i].EndPos > allEntities[j].EndPos
 	})
 
-	// Deduplicate overlapping entities (prefer higher confidence)
 	var merged []Entity
 	for _, entity := range allEntities {
-		// Check if this entity overlaps with the last merged entity
 		if len(merged) > 0 {
 			last := &merged[len(merged)-1]
 
-			// Check for overlap: entities overlap if one starts before the other ends
 			if entity.StartPos < last.EndPos {
-				// Overlapping entities - keep the one with higher confidence
-				// or merge if they represent the same text span
-				if entity.StartPos == last.StartPos && entity.EndPos == last.EndPos {
-					// Exact same span - keep higher confidence
-					if entity.Confidence > last.Confidence {
-						*last = entity
-					}
-					continue
+				label := last.Label
+				sameSpan := entity.StartPos == last.StartPos && entity.EndPos == last.EndPos
+				if (sameSpan || entity.Label != label) && outranks(entity, *last) {
+					last.Label = entity.Label
+					last.Confidence = entity.Confidence
 				}
-
-				// Partial overlap - if same label, extend to cover both
-				if entity.Label == last.Label {
-					if entity.EndPos > last.EndPos {
-						last.EndPos = entity.EndPos
-						// Re-slice from original text to ensure correct merged text
-						if last.StartPos < len(originalText) && last.EndPos <= len(originalText) {
-							last.Text = originalText[last.StartPos:last.EndPos]
-						}
+				// Keep the union masked: dropping the losing span would leak its tail.
+				if entity.EndPos > last.EndPos && entity.EndPos <= len(originalText) {
+					last.EndPos = entity.EndPos
+					last.Text = originalText[last.StartPos:last.EndPos]
+					if entity.Label == label {
 						last.Confidence = (last.Confidence + entity.Confidence) / 2
 					}
-					continue
-				}
-
-				// Different labels with overlap - keep higher confidence one
-				if entity.Confidence > last.Confidence {
-					*last = entity
 				}
 				continue
 			}

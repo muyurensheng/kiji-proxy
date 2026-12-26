@@ -128,6 +128,9 @@ func (s *SQLitePIIMappingDB) GetOrCreateMapping(ctx context.Context, original, d
 }
 
 func (s *SQLitePIIMappingDB) storeMapping(ctx context.Context, original, dummy, piiType string, confidence float64, generate func() string) (string, error) {
+	if passwordMarker.MatchString(piiType) || ContainsPassword(original, nil) {
+		return "", errors.New("password mappings cannot be persisted")
+	}
 	s.mappingMu.Lock()
 	defer s.mappingMu.Unlock()
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -189,4 +192,6 @@ func availableDummy(ctx context.Context, tx *sql.Tx, candidate string, generate 
 	return "", ErrDummyAlreadyUsed
 }
 
-func freshMappingPlaceholder() string { return "[REDACTED_" + uuid.NewString() + "]" }
+const mappingPlaceholderPrefix = "[REDACTED_"
+
+func freshMappingPlaceholder() string { return mappingPlaceholderPrefix + uuid.NewString() + "]" }

@@ -2,6 +2,7 @@ package pii
 
 import (
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -39,4 +40,26 @@ func TestGenerateReplacementUnknownLabelUsesPlaceholder(t *testing.T) {
 	if !strings.HasPrefix(replacement, "[REDACTED_SOMETHINGELSE_") {
 		t.Errorf("expected generic placeholder for unknown label, got %q", replacement)
 	}
+}
+
+func TestShortNumbersUseUniquePlaceholders(t *testing.T) {
+	service := NewGeneratorService()
+	for _, label := range []string{labelAge, labelBuildingNum} {
+		if got := service.GenerateReplacement(label, "32"); !strings.HasPrefix(got, "[REDACTED_") {
+			t.Errorf("%s replacement %q can collide with ordinary digits", label, got)
+		}
+	}
+}
+
+func TestGenerateReplacementConcurrent(t *testing.T) {
+	service := NewGeneratorService()
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for range 100 {
+				service.GenerateReplacement(labelPhoneNumber, "13800138000")
+			}
+		})
+	}
+	wg.Wait()
 }

@@ -533,7 +533,7 @@ func (h *Handler) maskPIIInText(ctx context.Context, text string, profile *piiSe
 
 // One snapshot spans detection and every field. Acquisition must succeed before
 // the provider visits any text; a cancelled/saturated reader never bypasses it.
-func (h *Handler) requestMasker(ctx context.Context, profile *piiServices.ResolvedProfile) (func(string, string) (string, map[string]string, []pii.Entity), func() error, error) {
+func (h *Handler) requestMasker(ctx context.Context, profile *piiServices.ResolvedProfile, body string) (func(string, string) (string, map[string]string, []pii.Entity), func() error, error) {
 	if h.maskingService == nil {
 		return func(text, _ string) (string, map[string]string, []pii.Entity) { return text, map[string]string{}, nil }, func() error { return ctx.Err() }, ctx.Err()
 	}
@@ -541,6 +541,7 @@ func (h *Handler) requestMasker(ctx context.Context, profile *piiServices.Resolv
 	if err != nil {
 		return nil, nil, err
 	}
+	request.ProtectPasswords(body, nil)
 	return func(text, prefix string) (string, map[string]string, []pii.Entity) {
 		result := request.MaskText(text, prefix)
 		return result.MaskedText, result.MaskedToOriginal, result.Entities
@@ -565,7 +566,7 @@ func (h *Handler) MaskPIIInTextWithLogging(ctx context.Context, text, site strin
 		return "", nil, nil, err
 	}
 
-	if h.loggingDB == nil {
+	if h.loggingDB == nil || !h.config.Logging.LogRequests || piiServices.ContainsPassword(text, entities) {
 		return maskedText, maskedToOriginal, entities, nil
 	}
 
@@ -614,7 +615,7 @@ type ProcessedRequest struct {
 	// Request-owned mappings survive global expiry through upstream wait and restoration.
 	MaskedToOriginal map[string]string
 	Entities         []pii.Entity
-	TransactionID    string // UUID to correlate all 4 log entries
+	TransactionID    string // Empty disables logging for a sensitive transaction.
 }
 
 // ProcessRequestBody processes a request body through PII detection and masking
@@ -630,8 +631,11 @@ func (h *Handler) ProcessRequestBody(ctx context.Context, body []byte, provider 
 		return nil, err
 	}
 
-	// Log both original and masked requests with shared context
-	if h.loggingDB != nil {
+	// A response may echo a password without its label. Suppress the entire transaction.
+	if piiServices.ContainsPassword(string(body), entities) {
+		transactionID = ""
+	}
+	if h.loggingDB != nil && h.config.Logging.LogRequests && transactionID != "" {
 		logCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 
@@ -664,7 +668,7 @@ func (h *Handler) ProcessResponseBody(ctx context.Context, body []byte, contentT
 	modifiedBody := h.responseProcessor.ProcessResponse(body, contentType, maskedToOriginal, provider)
 
 	// Log both masked and restored responses with shared context
-	if h.loggingDB != nil {
+	if h.loggingDB != nil && h.config.Logging.LogResponses && transactionID != "" {
 		logCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
 
@@ -693,7 +697,7 @@ func (h *Handler) ProcessResponseBody(ctx context.Context, body []byte, contentT
 // tool-call argument JSON are captured (concatenated in the logged text);
 // tool_result blocks on the request side are not.
 func (h *Handler) LogStreamedResponse(ctx context.Context, transactionID, maskedText, restoredText string) {
-	if h.loggingDB == nil {
+	if h.loggingDB == nil || !h.config.Logging.LogResponses || transactionID == "" {
 		return
 	}
 	logCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
@@ -746,7 +750,7 @@ func (h *Handler) addTransactionID(message string, transactionID string) string 
 // It only redacts PII from message content, not from other fields like "model"
 func (h *Handler) checkRequestPII(ctx context.Context, body string, provider *providers.Provider, profile *piiServices.ResolvedProfile) (masked string, pairs map[string]string, found []pii.Entity, resultErr error) {
 	log.Println("[Proxy] Checking for PII in request...")
-	mask, closeSnapshot, err := h.requestMasker(ctx, profile)
+	mask, closeSnapshot, err := h.requestMasker(ctx, profile, body)
 	if err != nil {
 		return "", nil, nil, err
 	}
@@ -766,9 +770,6 @@ func (h *Handler) checkRequestPII(ctx context.Context, body string, provider *pr
 
 	if len(entities) > 0 && h.config.Logging.LogPIIChanges {
 		log.Printf("PII masked: %d entities replaced", len(entities))
-		if h.config.Logging.LogVerbose {
-			log.Printf("Original request: %s", body)
-		}
 	}
 
 	// Marshal the masked request back to JSON

@@ -59,6 +59,10 @@ func (s *responseSession) transform(ctx context.Context, data []byte, outbound b
 			return nil, err
 		}
 		defer req.Close()
+		req.ProtectPasswords(string(data), nil)
+		for token, original := range s.pairs {
+			req.RememberCredential(token, original)
+		}
 		if _, err = s.maskValue(req, obj, 0); err != nil {
 			return nil, err
 		}
@@ -146,6 +150,7 @@ func (s *responseSession) maskValue(req *pii.MaskingRequest, v any, depth int) (
 					return nil, errUnsupportedEvent
 				}
 				s.pairs[token] = original
+				req.RememberCredential(token, original)
 			}
 		}
 		return result.MaskedText, nil

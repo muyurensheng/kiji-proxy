@@ -76,6 +76,14 @@ Profiles are stored in `pii_profiles.json` in the application data directory. On
 
 ---
 
+## Passwords and local storage
+
+Requests containing a `PASSWORD` or `SECURITYTOKEN` entity or a recognized marker such as `password`, `passwd`, `pwd`, `密码`, `api_key`, a bearer token or a private key block skip SQLite request and response logging, including streamed replies. Mappings for password-bearing text stay in memory for restoration and are unavailable through the stored mapping list or later unmask calls. A discussion of passwords can also trigger this precaution.
+
+`Logging.LogRequests` controls request logging, including `/api/pii/check`. `Logging.LogResponses` controls response logging. These options do not disable ordinary PII mappings. Existing database records and backups remain unchanged.
+
+Storage checks do not add detection rules. A password without a recognized marker or detector label may go undetected. The check API returns original values in its diagnostic response. Use synthetic data for testing.
+
 ## Mapping expiration
 
 On fresh installs, mappings expire **300 seconds after creation** by default. Set the duration as a
@@ -265,6 +273,12 @@ To manage patterns:
 2. Fill in both the **Name** and **Pattern** — a row is only saved once both fields are complete.
 3. To remove a pattern, click the row to select it, then click **−**.
 
+A pattern can use a named group `(?P<pii>...)` to mask only a value and keep its field name. Values that are clearly code, such as `string`, `getPassword()` or `${DB_PASSWORD}`, are skipped for these patterns.
+
+When matches overlap, the combined span is masked. `PASSWORD` and `SECURITYTOKEN` take priority over other labels.
+
+Names, companies and addresses found by the model are masked only when they are Chinese. English and Japanese text passes through. Japanese written only in kanji cannot be told apart and is masked. Model ZIP matches are ignored, so a postal code needs a matching pattern. Your own patterns are not affected.
+
 Custom patterns run **in addition to** the ML model, so anything they match is masked alongside model-detected PII. If a pattern can't be compiled, Kiji rejects the change and shows: *"Failed to save patterns. Check that each name and pattern is a valid RE2 expression."*
 
 **Example** — mask internal employee IDs like `EMP-4821`:
@@ -281,7 +295,7 @@ Custom patterns run **in addition to** the ML model, so anything they match is m
 
 ## Reviewing and deleting masked entities
 
-Every time Kiji masks a value, it records the original → masked pair so it can restore the original in the provider's response. The **PII Mappings** screen (**Menu → Mappings**) lets you review and manage those records.
+Kiji uses original → masked pairs to restore the original in the provider's response. Ordinary mappings are stored in SQLite. The **PII Mappings** screen (**Menu → Mappings**) lets you review and manage those records.
 
 The table has four sortable columns — click the arrows in any header to sort:
 

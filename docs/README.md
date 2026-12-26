@@ -19,6 +19,8 @@ Kiji Privacy Proxy is an intelligent privacy layer for API traffic. It automatic
 
 ## Documentation Chapters
 
+[Install the local Go proxy from source](11-local-install.md) covers compilation, configuration, TLS certificates and Codex verification.
+
 ### [Chapter 1: Getting Started](01-getting-started.md)
 
 Learn how to install and configure Dataiku's Kiji Privacy Proxy, and create your first release.

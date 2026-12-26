@@ -8,6 +8,14 @@ type DetectorInput struct {
 	// minimum confidence for this call only. It lets each request apply its PII
 	// profile's sensitivity without mutating shared detector state.
 	EntityConfidenceThreshold float64 `json:"entity_confidence_threshold,omitempty"`
+	// Disabled labels are dropped before overlaps are merged. Otherwise a
+	// disabled match could absorb an enabled one and leave it unmasked.
+	Disabled map[string]struct{} `json:"-"`
+}
+
+func (in DetectorInput) isDisabled(label string) bool {
+	_, ok := in.Disabled[label]
+	return ok
 }
 
 // effectiveThreshold returns the per-call threshold when set, else fallback.

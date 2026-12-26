@@ -1208,6 +1208,9 @@ func (s *Server) Close() error {
 		}
 	}
 
+	if s.transparentProxy != nil {
+		s.transparentProxy.CloseWebSockets()
+	}
 	if s.handler != nil {
 		return s.handler.Close()
 	}

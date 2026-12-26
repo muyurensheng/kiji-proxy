@@ -80,13 +80,27 @@ func (c *openaiCodec) transformEvent(lines [][]byte) []byte {
 		return concatLines(lines)
 	}
 
+	tail, changed := c.restoreEvent(typ, obj)
+	if !changed {
+		return concatLines(lines)
+	}
+	out := rewriteDataLine(lines, dataIdx, obj)
+	if tail == nil {
+		return out
+	}
+	b, _ := json.Marshal(tail)
+	return append([]byte("event: "+tail[jsonKeyType].(string)+"\ndata: "+string(b)+"\n\n"), out...)
+}
+
+// restoreEvent operates on the JSON shared by SSE and WebSocket messages.
+func (c *openaiCodec) restoreEvent(typ string, obj map[string]interface{}) (map[string]interface{}, bool) {
 	key := channelKey(obj)
 
 	switch {
 	case strings.HasSuffix(typ, ".delta"):
 		delta, ok := obj[jsonKeyDelta].(string)
 		if !ok {
-			return concatLines(lines) // non-text delta (e.g. audio): pass through
+			return nil, false // non-text delta (e.g. audio): pass through
 		}
 		c.masked.WriteString(delta) // raw model output, for audit
 		c.kind[key] = typ
@@ -95,15 +109,15 @@ func (c *openaiCodec) transformEvent(lines [][]byte) []byte {
 		emit, hold := c.streamRestore(c.carry[key]+delta, argumentsChannel(typ))
 		c.carry[key] = hold
 		obj[jsonKeyDelta] = emit
-		return rewriteDataLine(lines, dataIdx, obj)
+		return nil, true
 
 	case strings.HasSuffix(typ, ".done"), strings.HasSuffix(typ, ".completed"):
-		var out []byte
+		var out map[string]interface{}
 		// Flush any held-back delta tail as a synthetic delta so incremental
 		// renderers see the complete text before the terminating .done event.
 		if tail := c.carry[key]; tail != "" {
 			restored := c.flushCarry(tail, argumentsChannel(c.kind[key]))
-			out = append(out, c.tailDeltaEvent(typ, key, obj, restored)...)
+			out = c.tailDeltaEvent(typ, key, obj, restored)
 			delete(c.carry, key)
 			delete(c.kind, key)
 		}
@@ -114,10 +128,10 @@ func (c *openaiCodec) transformEvent(lines [][]byte) []byte {
 		// message from these, not from the deltas. (Not added to the audit
 		// accumulator: the deltas above already captured this text.)
 		restoreTextFields(obj, c.restore, c.restoreJSON)
-		return append(out, rewriteDataLine(lines, dataIdx, obj)...)
+		return out, true
 
 	default:
-		return concatLines(lines)
+		return nil, false
 	}
 }
 
@@ -263,7 +277,7 @@ func restoreTextFields(v interface{}, restore, restoreJSON func(string) string) 
 // is taken from the channel's recorded delta kind when available (a
 // "*.completed" event's type cannot be derived by suffix-trimming — it would
 // yield a bogus "response.completed.delta").
-func (c *openaiCodec) tailDeltaEvent(doneType, key string, obj map[string]interface{}, tail string) []byte {
+func (c *openaiCodec) tailDeltaEvent(doneType, key string, obj map[string]interface{}, tail string) map[string]interface{} {
 	deltaType := c.kind[key]
 	if deltaType == "" {
 		deltaType = strings.TrimSuffix(doneType, ".done") + ".delta"
@@ -274,10 +288,7 @@ func (c *openaiCodec) tailDeltaEvent(doneType, key string, obj map[string]interf
 			d[f] = v
 		}
 	}
-	b, _ := json.Marshal(d)
-	out := []byte("event: " + deltaType + "\n")
-	out = append(out, append(append([]byte("data: "), b...), '\n')...)
-	return append(out, '\n')
+	return d
 }
 
 // channelKey identifies an independent text channel within a Responses stream so

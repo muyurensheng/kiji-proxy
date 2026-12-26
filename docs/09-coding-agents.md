@@ -14,7 +14,7 @@ Hosts the proxy intercepts for coding agents:
 |-------|---------|-------|
 | Claude Code | `api.anthropic.com` | |
 | Codex (API key) | `api.openai.com` | `/v1/responses` and `/v1/chat/completions` |
-| Codex (ChatGPT login) | `chatgpt.com` | Only `/backend-api/codex/responses` is masked; other paths (MCP, model list, telemetry) pass through verbatim. Requires forcing SSE — see [below](#chatgpt-login-codex-force-sse-websockets-cannot-be-masked) |
+| Codex (ChatGPT login) | `chatgpt.com` | Only `/backend-api/codex/responses` is masked; other paths (MCP, model list, telemetry) pass through verbatim. See [WebSocket support and SSE fallback](#codex-websocket-support-and-sse-fallback) |
 
 For **any** agent, two things must be true:
 
@@ -102,13 +102,15 @@ This means if you already export `NODE_EXTRA_CA_CERTS` globally for Claude Code,
 - **API-key Codex** (`OPENAI_API_KEY` set) talks to `api.openai.com`. Your API key is forwarded untouched.
 - **ChatGPT-login Codex** (signed in with `codex login`) talks to `chatgpt.com/backend-api/codex/responses` with an OAuth bearer token. The proxy leaves the `Authorization` header untouched and only masks/restores content, so your session keeps working.
 
-Both use the environment variables above, but ChatGPT-login Codex needs **one extra piece of configuration** — see the next section.
+Both use the environment variables above.
 
-### ChatGPT-login Codex: force SSE (WebSockets cannot be masked)
+### Codex WebSocket support and SSE fallback
 
-Recent Codex versions stream completions over a **WebSocket** by default when signed in with ChatGPT. The prompt then travels inside WebSocket frames, which the proxy cannot inspect or mask — so the proxy **rejects protocol upgrades on masked endpoints** (fail-closed; you'll see Codex print `ERROR: Reconnecting... n/5` and the proxy log `Rejecting "websocket" upgrade on intercepted path`).
+With the transparent proxy and CA configured, try the default Codex provider without the SSE override. The proxy accepts WSS on `chatgpt.com/backend-api/codex/responses` and `api.openai.com/v1/responses`. It masks text in `response.create` requests, including tool outputs, and restores streamed text and final results. The local test uses a simulated upstream. Live client versions may use additional events.
 
-The fix is to steer Codex back to SSE. Its built-in `openai` provider cannot be overridden, so define a custom provider that points at the same ChatGPT backend with WebSockets disabled. Add to `~/.codex/config.toml`:
+This first version supports one active response per connection and direct continuation from the last completed response. Multiplexed streams, binary messages, media inputs and other client events are unsupported. Messages are limited to 16 MiB. Unsupported requests close the connection. Protocol identifiers and authentication headers are forwarded to the provider. WebSocket payloads are excluded from the request log.
+
+To fall back to SSE, define a custom provider that points at the same ChatGPT backend with WebSockets disabled. Add to `~/.codex/config.toml`:
 
 ```toml
 model_provider = "kiji"
@@ -138,7 +140,7 @@ The proxy/CA environment variables must still be set **in the same shell that ru
 | `HTTPS_PROXY` | `http://127.0.0.1:8081` | Routes Codex's HTTPS traffic (the completions call) through the proxy |
 | `CODEX_CA_CERTIFICATE` | path to `ca.crt` (see [Prerequisites](#prerequisites)) | Makes Codex trust the proxy's MITM certificate |
 
-> **Warning — bypass is silent.** If the proxy variables are missing, Codex talks to `chatgpt.com` directly: everything works and looks identical, but nothing is masked. Verify interception after setup (see [Verifying interception](#verifying-interception)) — a correct-looking reply with an **empty request log** means your prompt went out unmasked.
+> **Warning — bypass is silent.** If the proxy variables are missing, Codex talks to `chatgpt.com` directly: everything works and looks identical, but nothing is masked. Verify interception after setup (see [Verifying interception](#verifying-interception)).
 
 Only the completions path (`/backend-api/codex/responses`) is masked. Codex's other `chatgpt.com` traffic — its MCP transport, model list, telemetry — is passed through the proxy verbatim so the CLI works normally; none of it carries your prompt.
 
@@ -170,11 +172,15 @@ If you only use one agent, you only need its CA variable (plus the two proxy var
 | Direction | Covered |
 |-----------|---------|
 | Request → model | Chat `messages`; Responses-API `input` (string or message/part arrays), `instructions` (system prompt), tool-result `output`, and tool-call `arguments` |
-| Model → response | Assistant text and tool-call `arguments`, for both **streaming** (SSE) and **buffered** replies |
+| Model → response | Assistant text and tool-call `arguments`, for streaming (SSE or WSS) and buffered replies |
 
-Every interception is recorded in the proxy's request log (visible in the desktop app), with the masked text the model actually saw and the restored text the agent received. See [Masking Controls & Review](08-masking-controls.md) to tune what gets masked and to review or delete recorded mappings.
+HTTP and SSE interceptions are recorded in the proxy's request log (visible in the desktop app), with the masked text the model actually saw and the restored text the agent received. See [Masking Controls & Review](08-masking-controls.md) to tune what gets masked and to review or delete recorded mappings.
 
 ## Verifying interception
+
+For WSS, check the proxy process log for `[WebSocket] Protected connection established` and the expected host. This confirms routing. Use synthetic input and check for a new mapping to verify detection. An empty desktop request log is expected for WSS.
+
+For HTTP and SSE:
 
 1. **Check the proxy log.** Run a prompt in the agent, then open the desktop app's request log (or the standalone audit log). You should see an entry for the provider host with masked/restored content.
 2. **Capture the raw stream (debugging).** Set `KIJI_SSE_CAPTURE_DIR` before starting the proxy to mirror each upstream SSE stream to a file — useful for confirming exactly what the agent received:
@@ -194,13 +200,13 @@ Every interception is recorded in the proxy's request log (visible in the deskto
 - *Cause:* the agent doesn't trust the proxy CA.
 - *Fix:* confirm the CA variable points at a file that exists and is readable. For Codex, use `CODEX_CA_CERTIFICATE` (a **file path**, not a directory); the macOS keychain alone won't satisfy rustls. For Claude Code, use `NODE_EXTRA_CA_CERTS`. Quote paths that contain spaces.
 
-**Traffic isn't being intercepted (no log entries)**
+**No HTTP request log or protected WebSocket connection message**
 - *Cause:* the agent isn't using the proxy.
 - *Fix:* ensure `HTTP_PROXY` and `HTTPS_PROXY` are exported in the **same shell/process** that runs the agent. Check that `NO_PROXY`/`no_proxy` doesn't list `openai.com`, `chatgpt.com`, or `anthropic.com`. Confirm the proxy is listening on the port you set.
 
 **Codex prints `ERROR: Reconnecting... n/5` and the turn never completes**
-- *Cause:* Codex is trying to stream the completion over a WebSocket, which the proxy rejects because WebSocket frames cannot be masked. The proxy log shows `Rejecting "websocket" upgrade on intercepted path`.
-- *Fix:* force SSE with the custom provider config — see [ChatGPT-login Codex: force SSE](#chatgpt-login-codex-force-sse-websockets-cannot-be-masked).
+- *Cause:* the client may be sending an unsupported WebSocket event or the configured detector may be unavailable.
+- *Fix:* check detector health and try the [SSE fallback](#codex-websocket-support-and-sse-fallback).
 
 **ChatGPT-login Codex still fails after setup**
 - *Cause:* the proxy build doesn't intercept `chatgpt.com`, or the CA isn't trusted on that host.

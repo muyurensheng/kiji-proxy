@@ -3,6 +3,7 @@ package proxy
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/tls"
 	"fmt"
 	"io"
@@ -11,6 +12,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/dataiku/kiji-proxy/src/backend/config"
@@ -19,6 +22,10 @@ import (
 
 // TransparentProxy handles transparent HTTP/HTTPS proxying with PII processing
 type TransparentProxy struct {
+	wsMu         sync.Mutex
+	wsClosed     bool
+	wsSessions   map[net.Conn]context.CancelFunc
+	wsWG         sync.WaitGroup
 	router       *Router
 	certManager  *CertManager
 	handler      *Handler // Reuse existing Handler for PII processing
@@ -57,6 +64,7 @@ func NewTransparentProxy(
 	}
 
 	return &TransparentProxy{
+		wsSessions:   make(map[net.Conn]context.CancelFunc),
 		router:       router,
 		certManager:  certManager,
 		handler:      handler,
@@ -134,6 +142,10 @@ func (tp *TransparentProxy) handleHTTPRequest(w http.ResponseWriter, r *http.Req
 // interceptHTTP intercepts and processes HTTP requests with PII masking
 // This method delegates to the shared Handler for PII processing to ensure consistency
 func (tp *TransparentProxy) interceptHTTP(w http.ResponseWriter, r *http.Request, targetHost string, provider *providers.Provider) {
+	if r.Header.Get("Upgrade") != "" {
+		http.Error(w, "Protected upgrades require TLS", http.StatusNotImplemented)
+		return
+	}
 	log.Printf("[TransparentProxy] Intercepting HTTP request to %s", targetHost)
 
 	// Short-circuit CORS preflight: browsers fire OPTIONS before cross-origin
@@ -253,6 +265,14 @@ func (tp *TransparentProxy) interceptHTTP(w http.ResponseWriter, r *http.Request
 // passthroughHTTP passes through HTTP requests without processing
 func (tp *TransparentProxy) passthroughHTTP(w http.ResponseWriter, r *http.Request) {
 	log.Printf("[TransparentProxy] Passing through HTTP request to %s", r.Host)
+
+	if (r.URL.Scheme == "http" || r.URL.Scheme == "ws") && strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		r = r.Clone(r.Context())
+		r.URL.Scheme = "http"
+		r.Header.Del(ProfileHeader)
+		tp.reverseProxy.ServeHTTP(w, r)
+		return
+	}
 
 	// Create a new request with the original URL
 	targetURL := r.URL
@@ -417,6 +437,10 @@ func (tp *TransparentProxy) interceptCONNECT(w http.ResponseWriter, _ *http.Requ
 		// connection is forwarded verbatim so streaming side channels like the
 		// Codex MCP transport survive.
 		if tp.router.ShouldInterceptRequest(host, req.URL.Path) {
+			if req.Header.Get("Upgrade") != "" {
+				tp.handleWebSocket(conn, connReader, req, target)
+				return
+			}
 			tp.interceptHTTPOverTLS(conn, req, host, provider)
 		} else if !tp.passthroughHTTPOverTLS(conn, req, host) {
 			// Response framing can't keep the connection in sync; stop reusing it.
@@ -434,17 +458,6 @@ func (tp *TransparentProxy) interceptHTTPOverTLS(conn net.Conn, r *http.Request,
 		log.Printf("[TransparentProxy] Responding to OPTIONS preflight for %s%s", targetHost, r.URL.Path)
 		drainAndClose(r.Body)
 		writeCORSPreflightOverTLS(conn, r)
-		return
-	}
-
-	// Reject protocol upgrades (e.g. WebSocket) on intercepted paths: PII inside
-	// a switched protocol cannot be masked, so fail closed — and fast, so the
-	// client's fallback/retry logic isn't stalled by a 30s hang. (Codex can be
-	// steered to SSE via a provider config with supports_websockets = false.)
-	if upgrade := r.Header.Get("Upgrade"); upgrade != "" {
-		log.Printf("[TransparentProxy] ❌ Rejecting %q upgrade on intercepted path %s (cannot mask non-HTTP protocols)", upgrade, r.URL.Path)
-		drainAndClose(r.Body)
-		tp.writeErrorResponse(conn, http.StatusNotImplemented, "Kiji proxy: protocol upgrades are not supported on masked endpoints")
 		return
 	}
 

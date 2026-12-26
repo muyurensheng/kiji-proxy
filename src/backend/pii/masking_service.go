@@ -64,6 +64,7 @@ type MaskingRequest struct {
 	service *MaskingService
 	ctx     context.Context
 	err     error
+	strict  bool
 	session *mappingSession
 	profile *ResolvedProfile
 }
@@ -81,6 +82,15 @@ func (s *MaskingService) BeginRequest(ctx context.Context, profile *ResolvedProf
 		}
 	}
 	return r, nil
+}
+
+// BeginStrictRequest prevents a failed detector from forwarding original text.
+func (s *MaskingService) BeginStrictRequest(ctx context.Context, profile *ResolvedProfile) (*MaskingRequest, error) {
+	r, err := s.BeginRequest(ctx, profile)
+	if err == nil {
+		r.strict = true
+	}
+	return r, err
 }
 
 // Close releases the database view after all fields have been masked.
@@ -114,9 +124,20 @@ func (r *MaskingRequest) MaskText(text string, logPrefix string) MaskedResult {
 		}
 		input.EntityConfidenceThreshold = profile.Confidence
 	}
-	detector, err := s.detectorProvider.GetDetectorWith(extra...)
+	get := s.detectorProvider.GetDetectorWith
+	if r.strict {
+		input.RequireAll = true
+		if manager, ok := s.detectorProvider.(*ModelManager); ok {
+			get = manager.getStrictDetectorWith
+		}
+	}
+	detector, err := get(extra...)
 
 	if err != nil {
+		if r.strict {
+			r.err = err
+			return MaskedResult{}
+		}
 		log.Printf("%s ❌ Failed to get detector: %v", logPrefix, err)
 		return MaskedResult{
 			MaskedText:       text,
@@ -127,6 +148,10 @@ func (r *MaskingRequest) MaskText(text string, logPrefix string) MaskedResult {
 
 	piiFound, err := detector.Detect(r.ctx, input)
 	if err != nil {
+		if r.strict {
+			r.err = err
+			return MaskedResult{}
+		}
 		log.Printf("%s ❌ Failed to detect PII: %v", logPrefix, err)
 		return MaskedResult{
 			MaskedText:       text,

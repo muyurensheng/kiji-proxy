@@ -57,10 +57,7 @@ func (c *CompositeDetector) EntityTypes() []string {
 // detector's entities are treated as one group and reconciled by
 // mergeChunkEntities, which resolves overlaps in favor of higher confidence.
 //
-// A single detector failing does not fail the whole detection: its error is
-// logged and the entities from the detectors that succeeded are still returned.
-// Failing open on one detector would leak PII the others can still catch. Detect
-// only returns an error when every detector failed.
+// RequireAll propagates any failure. Otherwise successful detectors still contribute.
 func (c *CompositeDetector) Detect(ctx context.Context, input DetectorInput) (DetectorOutput, error) {
 	groups := make([][]Entity, 0, len(c.detectors))
 	var errs []error
@@ -81,7 +78,7 @@ func (c *CompositeDetector) Detect(ctx context.Context, input DetectorInput) (De
 		groups = append(groups, out.Entities)
 	}
 
-	if len(groups) == 0 && len(errs) > 0 {
+	if (input.RequireAll || len(groups) == 0) && len(errs) > 0 {
 		return DetectorOutput{}, errors.Join(errs...)
 	}
 	if len(errs) > 0 {

@@ -2,7 +2,8 @@ package pii
 
 // DetectorInput represents the input for PII detection
 type DetectorInput struct {
-	Text string `json:"text"`
+	RequireAll bool   `json:"-"`
+	Text       string `json:"text"`
 	// EntityConfidenceThreshold, when > 0, overrides the detector's default
 	// minimum confidence for this call only. It lets each request apply its PII
 	// profile's sensitivity without mutating shared detector state.

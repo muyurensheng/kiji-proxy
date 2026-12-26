@@ -89,6 +89,14 @@ func (mm *ModelManager) GetDetector() (pii.Detector, error) {
 // GetDetectorWith is GetDetector plus extra per-call detectors (e.g. the regex
 // detector of the request's PII profile) combined with the static ones.
 func (mm *ModelManager) GetDetectorWith(extra ...pii.Detector) (pii.Detector, error) {
+	return mm.getDetectorWith(false, extra...)
+}
+
+func (mm *ModelManager) getStrictDetectorWith(extra ...pii.Detector) (pii.Detector, error) {
+	return mm.getDetectorWith(true, extra...)
+}
+
+func (mm *ModelManager) getDetectorWith(strict bool, extra ...pii.Detector) (pii.Detector, error) {
 	mm.mu.RLock()
 	defer mm.mu.RUnlock()
 
@@ -96,8 +104,8 @@ func (mm *ModelManager) GetDetectorWith(extra ...pii.Detector) (pii.Detector, er
 	if mm.onnxEnabled {
 		if mm.isHealthy && mm.currentDetector != nil {
 			active = append(active, mm.currentDetector)
-		} else if len(mm.extraDetectors) == 0 && len(extra) == 0 {
-			// ONNX is the only configured detector and it is unavailable.
+		} else if strict || (len(mm.extraDetectors) == 0 && len(extra) == 0) {
+			// The request requires ONNX or has no fallback detector.
 			return nil, fmt.Errorf("model is unhealthy: %w", mm.lastError)
 		}
 	}

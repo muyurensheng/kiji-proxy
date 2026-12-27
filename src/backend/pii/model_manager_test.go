@@ -119,3 +119,17 @@ func TestGetModelIdentity(t *testing.T) {
 		t.Errorf("GetModelIdentity() = (%q,%q), want (sig-x, hash-y)", sig, hash)
 	}
 }
+
+func TestDisabledModelSkipsInitialLoad(t *testing.T) {
+	mm, err := NewModelManager(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer mm.Close()
+	if mm.GetLastError() != nil || mm.currentDetector != nil {
+		t.Fatal("disabled model attempted initial load")
+	}
+	if err := mm.ReloadModel(t.TempDir()); err == nil {
+		t.Fatal("explicit reload must still validate the directory")
+	}
+}

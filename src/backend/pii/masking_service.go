@@ -2,6 +2,7 @@ package pii
 
 import (
 	"context"
+	"fmt"
 	"log"
 	"regexp"
 	"sort"
@@ -37,6 +38,10 @@ type MaskingService struct {
 	detectorProvider DetectorProvider
 	generator        *GeneratorService
 	mapping          *PIIMapping // optional persistent original<->dummy store; nil disables reuse
+
+	// LogMaskedText adds an excerpt of the masked text to the detection log. The
+	// excerpt can hold sensitive text that no enabled rule recognized.
+	LogMaskedText bool
 }
 
 // NewMaskingService creates a new masking service.
@@ -221,8 +226,6 @@ func (r *MaskingRequest) MaskText(text string, logPrefix string) MaskedResult {
 		}
 	}
 
-	log.Printf("%s ⚠️  PII detected: %d entities", logPrefix, len(piiFound.Entities))
-
 	// Create mapping of original text to masked text
 	maskedToOriginal := make(map[string]string)
 	maskedText := text
@@ -322,11 +325,41 @@ func (r *MaskingRequest) MaskText(text string, logPrefix string) MaskedResult {
 		maskedText = strings.ReplaceAll(maskedText, s.original, s.masked)
 	}
 
+	labels := make([]string, len(entities))
+	for i, entity := range entities {
+		labels[len(entities)-1-i] = entity.Label // entities run from last to first
+	}
+	excerpt := ""
+	if s.LogMaskedText {
+		excerpt = fmt.Sprintf(": %q", maskedExcerpt(maskedText, maskedToOriginal))
+	}
+	log.Printf("%s ⚠️  PII detected: %d entities [%s]%s", logPrefix, len(entities), strings.Join(labels, ", "), excerpt)
+
 	return MaskedResult{
 		MaskedText:       maskedText,
 		MaskedToOriginal: maskedToOriginal,
 		Entities:         entities,
 	}
+}
+
+// maskedExcerpt returns the masked text around its first token.
+// shortcut: one window of 500 characters, show more when distant tokens matter.
+func maskedExcerpt(text string, tokens map[string]string) string {
+	first := len(text)
+	for token := range tokens {
+		if i := strings.Index(text, token); i >= 0 {
+			first = min(first, i)
+		}
+	}
+	before, after := []rune(text[:first]), []rune(text[first:])
+	prefix, suffix := "", ""
+	if len(before) > 100 {
+		before, prefix = before[len(before)-100:], "…"
+	}
+	if room := 500 - len(before); len(after) > room {
+		after, suffix = after[:room], "…"
+	}
+	return prefix + string(before) + string(after) + suffix
 }
 
 // filterDisabledEntities removes entities whose base label is in disabled

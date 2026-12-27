@@ -25,8 +25,8 @@ type ModelManager struct {
 	// They are static across model hot-reloads and are only closed on Close().
 	extraDetectors []pii.Detector
 	// onnxEnabled controls whether the ONNX detector participates in detection.
-	// When false, only the extra detectors are used (the model may still be loaded
-	// so the health/reload endpoints keep working).
+	// When false, only the extra detectors are used (explicit reload remains available
+	// through the model manager).
 	onnxEnabled               bool
 	modelDirectory            string
 	isHealthy                 bool
@@ -64,6 +64,10 @@ func NewModelManager(directory string, onnxEnabled bool, extraDetectors ...pii.D
 	// the threshold applied during ReloadModel below.
 	for _, d := range mm.extraDetectors {
 		d.SetEntityConfidenceThreshold(mm.entityConfidenceThreshold)
+	}
+
+	if !onnxEnabled {
+		return mm, nil
 	}
 
 	// Perform initial load - don't fail if model can't load, just mark as unhealthy

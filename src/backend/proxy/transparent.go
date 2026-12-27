@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -428,8 +429,9 @@ func (tp *TransparentProxy) interceptCONNECT(w http.ResponseWriter, _ *http.Requ
 		// Read HTTP request
 		req, err := http.ReadRequest(connReader)
 		if err != nil {
-			if err == io.EOF {
-				break
+			var netErr net.Error
+			if err == io.EOF || errors.As(err, &netErr) && netErr.Timeout() {
+				break // The client closed the connection or left it idle.
 			}
 			log.Printf("[TransparentProxy] ❌ Failed to read request: %v", err)
 			break

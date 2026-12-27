@@ -1462,3 +1462,12 @@ func unmaskForTest(t *testing.T, mapping *piiServices.PIIMapping, dummy string) 
 	value, found := result[dummy]
 	return value, found
 }
+
+func TestProcessRequestBody_EmptyBodySkipsDetection(t *testing.T) {
+	h := newTestHandler(t, &mockDetector{entities: []pii.Entity{{Text: "x", Label: "EMAIL", EndPos: 1}}}, nil)
+	var provider providers.Provider = h.providers.OpenAIProvider
+	got, err := h.ProcessRequestBody(t.Context(), nil, &provider, nil)
+	if err != nil || len(got.RedactedBody) != 0 || len(got.MaskedToOriginal) != 0 {
+		t.Fatalf("got %+v, %v", got, err)
+	}
+}

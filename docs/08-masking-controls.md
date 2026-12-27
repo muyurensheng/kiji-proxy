@@ -80,7 +80,7 @@ Profiles are stored in `pii_profiles.json` in the application data directory. On
 
 Requests containing a `PASSWORD` or `SECURITYTOKEN` entity or a recognized marker such as `password`, `passwd`, `pwd`, `密码`, `api_key`, a bearer token or a private key block skip SQLite request and response logging, including streamed replies. Mappings for password-bearing text stay in memory for restoration and are unavailable through the stored mapping list or later unmask calls. A discussion of passwords can also trigger this precaution.
 
-`Logging.LogRequests` controls request logging, including `/api/pii/check`. `Logging.LogResponses` controls response logging. These options do not disable ordinary PII mappings. Existing database records and backups remain unchanged.
+`Logging.LogRequests` controls request logging, including `/api/pii/check`. `Logging.LogResponses` controls response logging. The process log lists the detected labels. `Logging.LogPIIChanges` adds up to 500 characters of the masked text, including WebSocket text. That excerpt can contain sensitive text that no enabled rule recognized. These options do not disable ordinary PII mappings. Existing database records and backups remain unchanged.
 
 Storage checks do not add detection rules. A password without a recognized marker or detector label may go undetected. The check API returns original values in its diagnostic response. Use synthetic data for testing.
 

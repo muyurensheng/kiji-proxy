@@ -749,6 +749,9 @@ func (h *Handler) addTransactionID(message string, transactionID string) string 
 // checkRequestPII checks for PII in the request body and creates mappings
 // It only redacts PII from message content, not from other fields like "model"
 func (h *Handler) checkRequestPII(ctx context.Context, body string, provider *providers.Provider, profile *piiServices.ResolvedProfile) (masked string, pairs map[string]string, found []pii.Entity, resultErr error) {
+	if strings.TrimSpace(body) == "" {
+		return body, map[string]string{}, nil, ctx.Err() // For example, a GET request.
+	}
 	log.Println("[Proxy] Checking for PII in request...")
 	mask, closeSnapshot, err := h.requestMasker(ctx, profile, body)
 	if err != nil {
@@ -1003,6 +1006,7 @@ func NewHandler(cfg *config.Config) (*Handler, error) {
 	generatorService := piiServices.NewGeneratorService()
 	piiMapping := piiServices.NewPIIMappingWithDB(db, true)
 	maskingService := piiServices.NewMaskingService(modelManager, generatorService, piiMapping)
+	maskingService.LogMaskedText = cfg.Logging.LogPIIChanges
 
 	profiles, err := piiServices.NewProfileStore(loadedProfiles, enabled[config.DetectorTypeRegex], maskingService.GetAvailableEntityTypes, config.SavePIIProfiles)
 	if err != nil {
@@ -1010,14 +1014,9 @@ func NewHandler(cfg *config.Config) (*Handler, error) {
 	}
 	log.Printf("[Handler] Loaded %d PII profile(s); default %q", len(loadedProfiles.Profiles), loadedProfiles.DefaultProfile)
 
-	var responseProcessor *processor.ResponseProcessor
-	if detector != nil {
-		responseProcessor = processor.NewResponseProcessor(&detector, cfg.Logging)
-	} else {
-		// Model is unhealthy at startup - log warning but allow server to start
-		log.Printf("[Handler] Creating handler with unhealthy model - PII detection disabled until model is fixed")
-		responseProcessor = nil
-	}
+	// Restoring a response needs no detector, so it must also work when the regex
+	// detector comes from the profile or the model is unhealthy.
+	responseProcessor := processor.NewResponseProcessor(&detector, cfg.Logging)
 
 	// Create HTTP client that bypasses proxy to prevent infinite loop
 	// This is critical for transparent proxy mode where outbound requests

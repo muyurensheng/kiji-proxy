@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/dataiku/kiji-proxy/src/backend/config"
+	"github.com/dataiku/kiji-proxy/src/backend/providers"
 	"github.com/dataiku/kiji-proxy/src/backend/proxy"
 )
 
@@ -66,5 +67,15 @@ func TestProfileFailuresStopStartup(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRegexOnlyRestoresBufferedResponses(t *testing.T) {
+	s := expirationTestServer(t)
+	var provider providers.Provider = providers.NewOpenAIProvider("api.openai.com", "", nil)
+	body := []byte(`{"choices":[{"message":{"role":"assistant","content":"TOKEN"}}]}`)
+	got := s.handler.ProcessResponseBody(t.Context(), body, "application/json", map[string]string{"TOKEN": "original"}, "", &provider)
+	if !strings.Contains(string(got), `"content":"original`) {
+		t.Fatalf("not restored: %s", got)
 	}
 }

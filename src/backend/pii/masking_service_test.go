@@ -1,8 +1,12 @@
 package pii
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -510,5 +514,34 @@ func TestMaskText_ShortCardCodeDoesNotRewriteOtherNumbers(t *testing.T) {
 	got := mustMaskText(t, svc, text, "[test]")
 	if !strings.HasSuffix(got.MaskedText, ", line 123, room 1234") || strings.HasPrefix(got.MaskedText, "cvv 123") {
 		t.Errorf("masked text: %q", got.MaskedText)
+	}
+}
+
+func TestDetectionLogShowsLabelsAndMaskedText(t *testing.T) {
+	text := strings.Repeat("前", 300) + "\n密码 Secret941 邮箱 a@example.com " + strings.Repeat("后", 900)
+	var entities []detectors.Entity
+	for _, e := range []detectors.Entity{{Text: "Secret941", Label: "PASSWORD"}, {Text: "a@example.com", Label: "EMAIL"}} {
+		e.StartPos = strings.Index(text, e.Text)
+		e.EndPos = e.StartPos + len(e.Text)
+		entities = append(entities, e)
+	}
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	defer log.SetOutput(os.Stderr)
+	for _, enabled := range []bool{false, true} {
+		out.Reset()
+		s := newTestMaskingService(t, slices.Clone(entities))
+		s.LogMaskedText = enabled
+		if _, err := s.MaskText(t.Context(), text, nil, "[Test]"); err != nil {
+			t.Fatal(err)
+		}
+		line := out.String()
+		if !strings.Contains(line, "2 entities [PASSWORD, EMAIL]") || strings.Contains(line, "[REDACTED_") != enabled {
+			t.Errorf("LogMaskedText=%v: %s", enabled, line)
+		}
+		if strings.Contains(line, "Secret941") || strings.Contains(line, "a@example.com") ||
+			strings.Count(line, "\n") != 1 || utf8.RuneCountInString(line) > 650 {
+			t.Errorf("unsafe log line: %s", line)
+		}
 	}
 }

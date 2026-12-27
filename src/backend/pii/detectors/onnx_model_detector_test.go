@@ -1045,3 +1045,57 @@ func TestKeepChineseText(t *testing.T) {
 		}
 	}
 }
+
+func TestDetectionCacheKey(t *testing.T) {
+	in := DetectorInput{Text: "synthetic", Disabled: map[string]struct{}{"CITY": {}, "ZIP": {}}}
+	key := in.cacheKey(.25)
+	if key != in.cacheKey(.25) || key == in.cacheKey(.5) {
+		t.Fatal("cache key must include the effective threshold and stable labels")
+	}
+	delete(in.Disabled, "CITY")
+	if key == in.cacheKey(.25) {
+		t.Fatal("cache key must include disabled labels")
+	}
+}
+
+func TestDeveloperContextKeepsCredentials(t *testing.T) {
+	for _, text := range []string{"git checkout d9d4672", "password=d9d4672", "session 01a2b239-79b1-77e3-89ab-5a6dba419196"} {
+		e := Entity{Label: "PASSWORD", StartPos: len(text) - 7, EndPos: len(text)}
+		if len(filterDeveloperSpans(text, []Entity{e})) != 1 {
+			t.Fatal("password suppressed")
+		}
+	}
+}
+
+func TestONNXCacheBounds(t *testing.T) {
+	var fields detectorLRU[int, []Entity]
+	for i := range 513 {
+		if i == 512 {
+			fields.get(0)
+		}
+		fields.put(i, nil, 0, 512, 0)
+	}
+	if _, ok := fields.get(0); !ok || len(fields.entries) != 512 || fields.entries[1] != nil {
+		t.Fatal("lost hot negative result or exceeded field limit")
+	}
+	if chunkKey([]uint32{1, 256}) == chunkKey([]uint32{256, 1}) || chunkKey([]uint32{1}) == chunkKey([]uint32{1, 0}) {
+		t.Fatal("chunk order or length ignored")
+	}
+	const size = maxSeqLen * 53 * 4
+	var chunks detectorLRU[int, int]
+	for _, cost := range []int{size, 4} {
+		hits := 0
+		for range 2 {
+			for i := range 400 {
+				if _, ok := chunks.get(i); ok {
+					hits++
+				} else {
+					chunks.put(i, i, cost, maxChunkEntries, maxChunkBytes)
+				}
+			}
+		}
+		if hits != 0 || chunks.used > maxChunkBytes || len(chunks.entries) != min(maxChunkEntries, maxChunkBytes/cost) {
+			t.Fatalf("oversized scan: hits=%d bytes=%d entries=%d", hits, chunks.used, len(chunks.entries))
+		}
+	}
+}

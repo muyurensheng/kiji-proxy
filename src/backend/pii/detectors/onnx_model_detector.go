@@ -2,12 +2,15 @@ package pii
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"slices"
 	"sort"
@@ -45,15 +48,26 @@ type crfParams struct {
 	EndTransitions   []float32   `json:"end_transitions"`   // [num_labels]
 }
 
+type detectionKey struct {
+	text      [32]byte
+	threshold float64
+	disabled  string
+}
+
+func (in DetectorInput) cacheKey(threshold float64) detectionKey {
+	labels := slices.Sorted(maps.Keys(in.Disabled))
+	return detectionKey{sha256.Sum256([]byte(in.Text)), threshold, fmt.Sprintf("%q", labels)}
+}
+
 // ONNXModelDetectorSimple implements DetectorClass using an internal ONNX model
 type ONNXModelDetectorSimple struct {
-	// mu serializes inference and Close because the session reuses its tensors.
+	// mu serializes inference and Close to protect the session, tokenizer and cache.
 	mu                        sync.Mutex
 	tokenizer                 *tokenizers.Tokenizer
-	session                   *onnxruntime.AdvancedSession
-	inputTensor               *onnxruntime.Tensor[int64]
-	maskTensor                *onnxruntime.Tensor[int64]
-	outputTensor              *onnxruntime.Tensor[float32]
+	session                   *onnxruntime.DynamicAdvancedSession
+	observeRun                func(int)
+	cache                     detectorLRU[detectionKey, []Entity]
+	chunkCache                detectorLRU[[32]byte, []float32]
 	id2label                  map[string]string
 	label2id                  map[string]int
 	corefID2Label             map[string]string
@@ -279,27 +293,38 @@ func (d *ONNXModelDetectorSimple) Detect(ctx context.Context, input DetectorInpu
 		return DetectorOutput{}, errors.New("detector is closed")
 	}
 
-	// Initialize session and tensors on first use
+	threshold := input.effectiveThreshold(d.entityConfidenceThreshold)
+	key := input.cacheKey(threshold)
+	if cached, ok := d.cache.get(key); ok {
+		entities := slices.Clone(cached)
+		for i, e := range entities {
+			entities[i].Text = input.Text[e.StartPos:e.EndPos]
+		}
+		return DetectorOutput{Text: input.Text, Entities: entities}, nil
+	}
 	if d.session == nil {
-		if err := d.initializeSession(); err != nil {
+		session, err := onnxruntime.NewDynamicAdvancedSession(d.modelPath, []string{"input_ids", "attention_mask"}, []string{"pii_logits"}, nil)
+		if err != nil {
 			return DetectorOutput{}, fmt.Errorf("failed to initialize session: %w", err)
 		}
+		d.session = session
 	}
 
 	// Tokenize input with offsets to get character positions.
 	// Note: truncation is disabled in tokenizer.json (set to null) so that
 	// long texts are not silently truncated. We handle chunking ourselves.
-	encoding := d.tokenizer.EncodeWithOptions(input.Text, true, tokenizers.WithReturnOffsets())
+	encoding, err := d.tokenizer.EncodeWithOptionsErr(input.Text, true, tokenizers.WithReturnOffsets())
+	if err != nil {
+		return DetectorOutput{}, fmt.Errorf("tokenization failed: %w", err)
+	}
 	tokenIDs := encoding.IDs
 
 	// Split tokens into chunks for processing long texts
 	chunks := chunkTokens(tokenIDs, encoding.Offsets)
 
-	// A per-call threshold (e.g. from the request's PII profile) overrides the
-	// detector's construction-time default.
-	threshold := input.effectiveThreshold(d.entityConfidenceThreshold)
-
-	// Process each chunk and collect entities
+	// Oversized sequential scans would evict the entire working set.
+	payload := (len(tokenIDs) + (len(chunks)-1)*chunkOverlap) * d.numPIILabels * 4
+	admit := len(chunks) <= maxChunkEntries && payload <= maxChunkBytes
 	var chunkEntities [][]Entity
 	for _, chunk := range chunks {
 		// Check context cancellation
@@ -309,37 +334,74 @@ func (d *ONNXModelDetectorSimple) Detect(ctx context.Context, input DetectorInpu
 		default:
 		}
 
-		// Convert to int64 for ONNX
-		inputIDs := make([]int64, len(chunk.tokenIDs))
-		attentionMask := make([]int64, len(chunk.tokenIDs))
-		for i := range chunk.tokenIDs {
-			inputIDs[i] = int64(chunk.tokenIDs[i])
-			attentionMask[i] = 1 // All tokens are attended to
-		}
-
-		// Update input tensors with new data
-		d.updateInputTensors(inputIDs, attentionMask)
-
-		// Run inference
-		if err := d.session.Run(); err != nil {
+		entities, err := d.inferChunk(input.Text, chunk, threshold, admit)
+		if err != nil {
 			return DetectorOutput{}, fmt.Errorf("failed to run inference on chunk: %w", err)
 		}
-
-		// Process results for this chunk
-		// Offsets in chunk already contain absolute character positions from original text
-		entities := d.processOutputInline(input.Text, chunk.tokenIDs, chunk.offsets, threshold)
 		// Filter before merging so that a dropped span cannot widen another match.
 		entities = slices.DeleteFunc(entities, func(e Entity) bool { return input.isDisabled(e.Label) })
-		chunkEntities = append(chunkEntities, keepChineseText(entities, input.Text))
+		chunkEntities = append(chunkEntities, keepChineseText(filterDeveloperSpans(input.Text, entities), input.Text))
 	}
 
+	if err := ctx.Err(); err != nil {
+		return DetectorOutput{}, err
+	}
 	// Merge entities from all chunks, handling overlaps
 	entities := mergeChunkEntities(chunkEntities, input.Text)
+	// Bound both entry count and span storage. Each reload creates a new detector.
+	if len(entities) <= 128 {
+		spans := slices.Clone(entities)
+		for i := range spans {
+			spans[i].Text = ""
+		}
+		d.cache.put(key, spans, 0, 512, 0)
+	}
 
 	return DetectorOutput{
 		Text:     input.Text,
 		Entities: entities,
 	}, nil
+}
+
+var (
+	checkoutHash = regexp.MustCompile(`^git checkout ([a-fA-F0-9]{7,40})$`)
+	sessionUUID  = regexp.MustCompile(`(?i)^session ([a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12})$`)
+	temporaryCWD = regexp.MustCompile(`^<cwd>/(?:private/)?tmp/([a-zA-Z0-9_-]+\.[a-zA-Z0-9]{6,12})</cwd>$`)
+	loginPair    = regexp.MustCompile(`^[a-zA-Z0-9_.-]+/([^\s/]+)\s+可以登录`)
+)
+
+// Only suppress model guesses inside a complete developer context.
+func filterDeveloperSpans(text string, entities []Entity) []Entity {
+	if len(entities) == 0 {
+		return entities
+	}
+	if m := loginPair.FindStringSubmatchIndex(text); m != nil {
+		for i, e := range entities {
+			if e.Label == "PASSWORD" && e.StartPos >= m[2] && e.EndPos <= m[3] {
+				entities[i].StartPos = m[2]
+				entities[i].EndPos = m[3]
+				entities[i].Text = text[m[2]:m[3]]
+				return slices.DeleteFunc(entities, func(other Entity) bool {
+					return other.Label == "USERNAME" && other.StartPos >= m[2] && other.EndPos <= m[3]
+				})
+			}
+		}
+	}
+	return slices.DeleteFunc(entities, func(e Entity) bool {
+		var m []int
+		switch e.Label {
+		case "IDCARDNUM":
+			m = checkoutHash.FindStringSubmatchIndex(text)
+		case "DRIVERLICENSENUM":
+			m = temporaryCWD.FindStringSubmatchIndex(text)
+		case "SECURITYTOKEN":
+			m = sessionUUID.FindStringSubmatchIndex(text)
+			if m == nil {
+				m = temporaryCWD.FindStringSubmatchIndex(text)
+			}
+		}
+		return m != nil && e.StartPos >= m[2] && e.EndPos <= m[3]
+	})
 }
 
 // classifyToken returns the best label and its softmax confidence for a single token's logits.
@@ -677,16 +739,13 @@ func filterEmptyEntities(entities []Entity) []Entity {
 }
 
 // processOutputInline converts model output to entities (inline to avoid compilation issues)
-func (d *ONNXModelDetectorSimple) processOutputInline(originalText string, tokenIDs []uint32, offsets []tokenizers.Offset, threshold float64) []Entity {
-	outputData := d.outputTensor.GetData()
+func (d *ONNXModelDetectorSimple) processOutputInline(originalText string, tokenIDs []uint32, offsets []tokenizers.Offset, threshold float64, outputData []float32) []Entity {
 
 	// Ensure we don't process more tokens than we have
 	numTokens := len(tokenIDs)
 	if len(offsets) < numTokens {
 		numTokens = len(offsets)
 	}
-
-	fmt.Printf("[ONNX Model Response] Processing %d tokens, output tensor size: %d, numPIILabels: %d\n", numTokens, len(outputData), d.numPIILabels)
 
 	// Decode label sequence: use Viterbi if CRF params available, otherwise argmax
 	var bestLabels []int
@@ -719,7 +778,6 @@ func (d *ONNXModelDetectorSimple) processOutputInline(originalText string, token
 	entities := filterEmptyEntities(state.entities)
 
 	// Never print token or entity text: stdout may be persisted.
-	fmt.Printf("[ONNX Model Response] Extracted %d entities from chunk\n", len(entities))
 
 	return entities
 }
@@ -862,84 +920,57 @@ func trimEntityBounds(text string, start, end uint) (uint, uint) {
 	}
 }
 
-// initializeSession initializes the ONNX session and tensors
-func (d *ONNXModelDetectorSimple) initializeSession() error {
-	// Create input tensors with maximum sequence length
-	maxSeqLen := int64(512) // Based on config max_position_embeddings
-	batchSize := int64(1)
-
-	inputShape := onnxruntime.NewShape(batchSize, maxSeqLen)
-	inputTensor, err := onnxruntime.NewTensor(inputShape, make([]int64, maxSeqLen))
-	if err != nil {
-		return fmt.Errorf("failed to create input tensor: %w", err)
+func (d *ONNXModelDetectorSimple) inferChunk(text string, chunk tokenChunk, threshold float64, admit bool) ([]Entity, error) {
+	multi := !chunk.isFirst || !chunk.isLast
+	var key [32]byte
+	if multi {
+		key = chunkKey(chunk.tokenIDs)
+		if logits, ok := d.chunkCache.get(key); ok {
+			return d.processOutputInline(text, chunk.tokenIDs, chunk.offsets, threshold, logits), nil
+		}
 	}
-
-	maskTensor, err := onnxruntime.NewTensor(inputShape, make([]int64, maxSeqLen))
+	logits, err := d.runChunk(chunk.tokenIDs)
 	if err != nil {
-		if err := inputTensor.Destroy(); err != nil {
-			fmt.Printf("Warning: failed to destroy input tensor during cleanup: %v\n", err)
-		}
-		return fmt.Errorf("failed to create mask tensor: %w", err)
+		return nil, err
 	}
-
-	// Create output tensor
-	outputShape := onnxruntime.NewShape(batchSize, maxSeqLen, int64(d.numPIILabels))
-	outputTensor, err := onnxruntime.NewEmptyTensor[float32](outputShape)
-	if err != nil {
-		if err := inputTensor.Destroy(); err != nil {
-			fmt.Printf("Warning: failed to destroy input tensor during cleanup: %v\n", err)
-		}
-		if err := maskTensor.Destroy(); err != nil {
-			fmt.Printf("Warning: failed to destroy mask tensor during cleanup: %v\n", err)
-		}
-		return fmt.Errorf("failed to create output tensor: %w", err)
+	if multi && admit {
+		d.chunkCache.put(key, logits, len(logits)*4, maxChunkEntries, maxChunkBytes)
 	}
-
-	// Create session
-	// d.modelPath already contains the full path to the model file
-	// Model outputs both pii_logits and coref_logits, but we only use pii_logits for now
-	session, err := onnxruntime.NewAdvancedSession(d.modelPath,
-		[]string{"input_ids", "attention_mask"},
-		[]string{"pii_logits"},
-		[]onnxruntime.Value{inputTensor, maskTensor},
-		[]onnxruntime.Value{outputTensor},
-		nil)
-	if err != nil {
-		if err := inputTensor.Destroy(); err != nil {
-			fmt.Printf("Warning: failed to destroy input tensor during cleanup: %v\n", err)
-		}
-		if err := maskTensor.Destroy(); err != nil {
-			fmt.Printf("Warning: failed to destroy mask tensor during cleanup: %v\n", err)
-		}
-		if err := outputTensor.Destroy(); err != nil {
-			fmt.Printf("Warning: failed to destroy output tensor during cleanup: %v\n", err)
-		}
-		return fmt.Errorf("failed to create session: %w", err)
-	}
-
-	d.session = session
-	d.inputTensor = inputTensor
-	d.maskTensor = maskTensor
-	d.outputTensor = outputTensor
-
-	return nil
+	return d.processOutputInline(text, chunk.tokenIDs, chunk.offsets, threshold, logits), nil
 }
 
-// updateInputTensors updates the input tensors with new data
-func (d *ONNXModelDetectorSimple) updateInputTensors(inputIDs, attentionMask []int64) {
-	// Get current tensor data and update it
-	inputData := d.inputTensor.GetData()
-	maskData := d.maskTensor.GetData()
-
-	// Clear previous data
-	for i := range inputData {
-		inputData[i] = 0
-		maskData[i] = 0
+func (d *ONNXModelDetectorSimple) runChunk(tokenIDs []uint32) ([]float32, error) {
+	n := int64(len(tokenIDs))
+	shape := onnxruntime.NewShape(1, n)
+	ids, err := onnxruntime.NewEmptyTensor[int64](shape)
+	if err != nil {
+		return nil, err
 	}
-
-	// Copy new data
-	copy(inputData, inputIDs)
-	copy(maskData, attentionMask)
+	defer ids.Destroy()
+	mask, err := onnxruntime.NewEmptyTensor[int64](shape)
+	if err != nil {
+		return nil, err
+	}
+	defer mask.Destroy()
+	for i, id := range tokenIDs {
+		ids.GetData()[i] = int64(id)
+		mask.GetData()[i] = 1
+	}
+	out, err := onnxruntime.NewEmptyTensor[float32](onnxruntime.NewShape(1, n, int64(d.numPIILabels)))
+	if err != nil {
+		return nil, err
+	}
+	defer out.Destroy()
+	if d.observeRun != nil {
+		d.observeRun(len(tokenIDs))
+	}
+	if err = d.session.Run([]onnxruntime.Value{ids, mask}, []onnxruntime.Value{out}); err != nil {
+		return nil, err
+	}
+	if !slices.Equal(out.GetShape(), onnxruntime.NewShape(1, n, int64(d.numPIILabels))) || len(out.GetData()) != len(tokenIDs)*d.numPIILabels {
+		return nil, errors.New("unexpected PII logits shape")
+	}
+	return slices.Clone(out.GetData()), nil
 }
 
 // Close implements the Detector interface
@@ -954,24 +985,8 @@ func (d *ONNXModelDetectorSimple) Close() error {
 		}
 		d.session = nil
 	}
-	if d.inputTensor != nil {
-		if err := d.inputTensor.Destroy(); err != nil {
-			errs = append(errs, fmt.Errorf("failed to destroy input tensor: %w", err))
-		}
-		d.inputTensor = nil
-	}
-	if d.maskTensor != nil {
-		if err := d.maskTensor.Destroy(); err != nil {
-			errs = append(errs, fmt.Errorf("failed to destroy mask tensor: %w", err))
-		}
-		d.maskTensor = nil
-	}
-	if d.outputTensor != nil {
-		if err := d.outputTensor.Destroy(); err != nil {
-			errs = append(errs, fmt.Errorf("failed to destroy output tensor: %w", err))
-		}
-		d.outputTensor = nil
-	}
+	d.cache = detectorLRU[detectionKey, []Entity]{}
+	d.chunkCache = detectorLRU[[32]byte, []float32]{}
 	if d.tokenizer != nil {
 		if err := d.tokenizer.Close(); err != nil {
 			errs = append(errs, fmt.Errorf("failed to close tokenizer: %w", err))
